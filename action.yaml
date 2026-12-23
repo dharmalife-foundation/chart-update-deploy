@@ -47,41 +47,77 @@ runs:
         helm registry login asia-south1-docker.pkg.dev --username oauth2accesstoken --password ${{ steps.auth.outputs.auth_token }}
       shell: bash
 
-    - name: Update Dependency
-      run: |
-        set -euo pipefail
-        cd "${{ inputs.chart-name }}/envs/${{ inputs.env }}"
-
-        yq -i '(.dependencies[] | select(.name == "${{ inputs.dependency }}")).version = "${{ inputs.chart-version }}"' './Chart.yaml'
-
-        # Prod umbrella charts often pin image.tag; keep it in sync with the app
-        # version when provided so deploys do not keep serving an old image.
-        if [ -n "${{ inputs.image-tag }}" ]; then
-          values_key="$(yq -r '.dependencies[] | select(.name == "${{ inputs.dependency }}") | .alias // .name' './Chart.yaml')"
-          if yq -e ".\"${values_key}\".image" './values.yaml' >/dev/null 2>&1; then
-            yq -i ".\"${values_key}\".image.tag = \"${{ inputs.image-tag }}\"" './values.yaml'
-            echo "Updated ${values_key}.image.tag to ${{ inputs.image-tag }}"
-          else
-            echo "No image block found for ${values_key}; skipping image.tag update"
-          fi
-        fi
-
-        helm dependency update
-      shell: bash
-
-    - name: Commit Changes
+    - name: Update Dependency and Push
       env:
         GIT_AUTHOR_NAME: Dharmalife
         GIT_COMMITTER_NAME: Dharmalife
         GIT_AUTHOR_EMAIL: github@beezlabs.com
         GIT_COMMITTER_EMAIL: github@beezlabs.com
+        CHART_NAME: ${{ inputs.chart-name }}
+        DEPLOY_ENV: ${{ inputs.env }}
+        CHART_VERSION: ${{ inputs.chart-version }}
+        DEPENDENCY: ${{ inputs.dependency }}
+        IMAGE_TAG: ${{ inputs.image-tag }}
+        MAX_ATTEMPTS: "6"
       run: |
-        git add -A
-        if [ -n "${{ inputs.image-tag }}" ]; then
-          msg="feat: Update umbrella chart for ${{ inputs.chart-name }} in ${{ inputs.env }} environment for chart version ${{ inputs.chart-version }} (image tag ${{ inputs.image-tag }})"
-        else
-          msg="feat: Update umbrella chart for ${{ inputs.chart-name }} in ${{ inputs.env }} environment for chart version ${{ inputs.chart-version }}"
+        set -euo pipefail
+
+        branch="$(git rev-parse --abbrev-ref HEAD)"
+        env_dir="${CHART_NAME}/envs/${DEPLOY_ENV}"
+
+        msg="feat: Update umbrella chart for ${CHART_NAME} in ${DEPLOY_ENV} environment for chart version ${CHART_VERSION}"
+        if [ -n "${IMAGE_TAG}" ]; then
+          msg="${msg} (image tag ${IMAGE_TAG})"
         fi
-        git diff-index --quiet HEAD || git commit -m "$msg"
-        git push
+
+        update_chart() (
+          set -euo pipefail
+          cd "${env_dir}"
+
+          yq -i '(.dependencies[] | select(.name == strenv(DEPENDENCY))).version = strenv(CHART_VERSION)' './Chart.yaml'
+
+          # Prod umbrella charts often pin image.tag; keep it in sync with the app
+          # version when provided so deploys do not keep serving an old image.
+          if [ -n "${IMAGE_TAG}" ]; then
+            values_key="$(yq -r '.dependencies[] | select(.name == strenv(DEPENDENCY)) | .alias // .name' './Chart.yaml')"
+            export values_key
+            if yq -e '.[strenv(values_key)].image' './values.yaml' >/dev/null 2>&1; then
+              yq -i '.[strenv(values_key)].image.tag = strenv(IMAGE_TAG) | .[strenv(values_key)].image.tag style="double"' './values.yaml'
+              echo "Updated ${values_key}.image.tag to ${IMAGE_TAG}"
+            else
+              echo "No image block found for ${values_key}; skipping image.tag update"
+            fi
+          fi
+
+          helm dependency update
+        )
+
+        # Every service deploys by pushing to this one repo, so another deploy can
+        # land between our checkout and our push. When that happens, redo the update
+        # on the latest commit. A rebase would conflict on the generated Chart.lock.
+        for attempt in $(seq 1 "${MAX_ATTEMPTS}"); do
+          # Not `if ! update_chart`: that would disable `set -e` inside it.
+          update_chart
+
+          git add -A
+          if git diff-index --quiet HEAD; then
+            echo "${env_dir} is already up to date"
+            exit 0
+          fi
+          git commit -m "${msg}"
+
+          if git push origin "HEAD:${branch}"; then
+            exit 0
+          fi
+
+          if [ "${attempt}" -lt "${MAX_ATTEMPTS}" ]; then
+            echo "::warning::Push rejected (attempt ${attempt}/${MAX_ATTEMPTS}); retrying on the latest ${branch}"
+            sleep "$((RANDOM % 5 + 1))"
+            git fetch --depth=1 origin "${branch}"
+            git reset --hard FETCH_HEAD
+          fi
+        done
+
+        echo "::error::Could not push the deploy commit after ${MAX_ATTEMPTS} attempts"
+        exit 1
       shell: bash
