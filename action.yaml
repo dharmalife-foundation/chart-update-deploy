@@ -49,10 +49,10 @@ runs:
 
     - name: Update Dependency and Push
       env:
-        GIT_AUTHOR_NAME: Dharmalife
-        GIT_COMMITTER_NAME: Dharmalife
-        GIT_AUTHOR_EMAIL: github@beezlabs.com
-        GIT_COMMITTER_EMAIL: github@beezlabs.com
+        GIT_AUTHOR_NAME: Somil Nandan
+        GIT_COMMITTER_NAME: Somil Nandan
+        GIT_AUTHOR_EMAIL: 32505788+dharmalife3@users.noreply.github.com
+        GIT_COMMITTER_EMAIL: 32505788+dharmalife3@users.noreply.github.com
         CHART_NAME: ${{ inputs.chart-name }}
         DEPLOY_ENV: ${{ inputs.env }}
         CHART_VERSION: ${{ inputs.chart-version }}
